@@ -3,11 +3,12 @@ import { Telegraf, Markup } from "telegraf";
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const API_BASE = process.env.TOOLDESK_API_URL || "https://tooldesk-production.up.railway.app";
 const ADMIN_KEY = process.env.ADMIN_SYNC_KEY || "";
+const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "";
 const SUPPORT_HANDLE = process.env.SUPPORT_HANDLE || "@ToolDeskSupport";
 const ANNOUNCEMENTS_URL = process.env.ANNOUNCEMENTS_URL || API_BASE;
 
-// Set BINANCE_PAY_ID in Railway Variables (e.g. 123456789)
-const BINANCE_PAY_ID = process.env.BINANCE_PAY_ID || "Set BINANCE_PAY_ID in Railway Variables";
+// Set BINANCE_PAY_ID in Railway Variables (e.g. 1050288624)
+const BINANCE_PAY_ID = process.env.BINANCE_PAY_ID || "1050288624";
 
 if (!BOT_TOKEN) {
   console.error("Missing TELEGRAM_BOT_TOKEN");
@@ -38,7 +39,7 @@ let lastFetch = 0;
 
 // userId -> { productId, productName, unitPrice, maxQty }
 const pendingQty = new Map();
-// userId -> { productId, productName, unitPrice, qty, total, buyerName, buyerContact, paymentMethod }
+// userId -> { productId, productName, unitPrice, qty, total, paymentMethod, awaitingContact, defaultName, defaultContact }
 const pendingContact = new Map();
 // userId -> { orderId, total, paymentMethod, awaitingProof }
 const pendingProof = new Map();
@@ -170,6 +171,8 @@ async function showPaymentMethods(ctx, session) {
 }
 
 async function submitOrder(ctx, session) {
+  const clientOrderRef = `TD-${Date.now()}-${ctx.from.id}-${session.productId}`;
+
   const res = await fetch(`${API_BASE}/api/orders`, {
     method: "POST",
     headers: {
@@ -177,6 +180,7 @@ async function submitOrder(ctx, session) {
       ...(ADMIN_KEY ? { "x-admin-key": ADMIN_KEY } : {})
     },
     body: JSON.stringify({
+      clientOrderRef,
       productId: session.productId,
       toolId: session.productId,
       itemId: session.productId,
@@ -205,7 +209,7 @@ async function submitOrder(ctx, session) {
   }
 
   const order = await res.json();
-  const orderId = order.id || order.orderId || "Pending";
+  const orderId = order.id || order.orderId || clientOrderRef;
   const totalText = session.unitPrice !== null ? `$${session.total.toFixed(2)}` : "N/A";
 
   pendingProof.set(ctx.from.id, {
@@ -237,6 +241,33 @@ async function submitOrder(ctx, session) {
   );
 }
 
+async function notifyAdminProof(ctx, proof, details) {
+  if (!ADMIN_CHAT_ID) return;
+  try {
+    await bot.telegram.sendMessage(
+      ADMIN_CHAT_ID,
+      [
+        "🧾 *New Payment Proof*",
+        `Order ID: \`${proof.orderId}\``,
+        `Amount: *${proof.total}*`,
+        `Buyer: ${ctx.from.username ? `@${ctx.from.username}` : ctx.from.id} (\`${ctx.from.id}\`)`,
+        `Details: ${details}`
+      ].join("\n"),
+      {
+        parse_mode: "Markdown",
+        ...Markup.inlineKeyboard([
+          [
+            Markup.button.callback("✅ Approve", `APPR_${ctx.from.id}_${proof.orderId}`),
+            Markup.button.callback("❌ Reject", `REJ_${ctx.from.id}_${proof.orderId}`)
+          ]
+        ])
+      }
+    );
+  } catch (err) {
+    console.error("ADMIN_NOTIFY_ERROR:", err);
+  }
+}
+
 bot.start((ctx) => sendHome(ctx, false));
 bot.command("tools", (ctx) => sendHome(ctx, false));
 
@@ -249,6 +280,7 @@ bot.action("CANCEL_FLOW", async (ctx) => {
   await ctx.answerCbQuery("Cancelled");
   pendingQty.delete(ctx.from.id);
   pendingContact.delete(ctx.from.id);
+  pendingProof.delete(ctx.from.id);
   await ctx.reply("Order cancelled.");
 });
 
@@ -301,7 +333,7 @@ bot.action(/^VIEW_(.+)$/, async (ctx) => {
   ];
   if (stock !== null) lines.push(`➕ Stock: ${stock}`);
   if (sold !== null) lines.push(`📊 Sold: ${sold}`);
-  lines.push("", `📝 *Description:*`, desc);
+  lines.push("", "📝 *Description:*", desc);
 
   await ctx.reply(lines.join("\n"), {
     parse_mode: "Markdown",
@@ -338,15 +370,12 @@ bot.action("PAY_BINANCE", async (ctx) => {
 
   session.paymentMethod = "Binance Pay";
   session.awaitingContact = true;
-  pendingContact.set(ctx.from.id, session);
-
-  const defaultName =
+  session.defaultName =
     [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ").trim() ||
     ctx.from.username ||
     "Telegram User";
-  const defaultContact = ctx.from.username ? `@${ctx.from.username}` : `tg:${ctx.from.id}`;
-  session.defaultName = defaultName;
-  session.defaultContact = defaultContact;
+  session.defaultContact = ctx.from.username ? `@${ctx.from.username}` : `tg:${ctx.from.id}`;
+  pendingContact.set(ctx.from.id, session);
 
   await ctx.reply(
     [
@@ -375,12 +404,38 @@ bot.action(/^PAID_(.+)$/, async (ctx) => {
   );
 });
 
+bot.action(/^APPR_(\d+)_(.+)$/, async (ctx) => {
+  const buyerId = ctx.match[1];
+  const orderId = ctx.match[2];
+  await ctx.answerCbQuery("Approved");
+  await ctx.editMessageText(`✅ Approved Order \`${orderId}\``, { parse_mode: "Markdown" });
+  await bot.telegram.sendMessage(
+    buyerId,
+    `✅ Payment verified for Order \`${orderId}\`! Your item will be delivered shortly.`,
+    { parse_mode: "Markdown" }
+  );
+});
+
+bot.action(/^REJ_(\d+)_(.+)$/, async (ctx) => {
+  const buyerId = ctx.match[1];
+  const orderId = ctx.match[2];
+  await ctx.answerCbQuery("Rejected");
+  await ctx.editMessageText(`❌ Rejected Order \`${orderId}\``, { parse_mode: "Markdown" });
+  await bot.telegram.sendMessage(
+    buyerId,
+    `❌ Payment proof for Order \`${orderId}\` could not be verified. Please contact ${SUPPORT_HANDLE}.`,
+    { parse_mode: "Markdown" }
+  );
+});
+
 bot.on("photo", async (ctx) => {
   const proof = pendingProof.get(ctx.from.id);
   if (!proof || !proof.awaitingProof) return;
 
   const caption = ctx.message.caption?.trim() || "Screenshot attached";
   pendingProof.delete(ctx.from.id);
+
+  await notifyAdminProof(ctx, proof, caption);
 
   await ctx.reply(
     `✅ Payment proof received for Order \`${proof.orderId}\` (${caption}). Support will verify and deliver shortly.`,
@@ -443,6 +498,9 @@ bot.on("text", async (ctx) => {
   const proof = pendingProof.get(userId);
   if (proof && proof.awaitingProof) {
     pendingProof.delete(userId);
+
+    await notifyAdminProof(ctx, proof, `TXID: ${text}`);
+
     await ctx.reply(
       `✅ Payment reference \`${text}\` recorded for Order \`${proof.orderId}\`. Support will verify and deliver shortly.`,
       { parse_mode: "Markdown" }
