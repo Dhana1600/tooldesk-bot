@@ -3,7 +3,7 @@ import { Telegraf, Markup } from "telegraf";
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const API_BASE = process.env.TOOLDESK_API_URL || "https://tooldesk-production.up.railway.app";
 const ADMIN_KEY = process.env.ADMIN_SYNC_KEY || "";
-const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "";
+const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || "").trim();
 const SUPPORT_HANDLE = process.env.SUPPORT_HANDLE || "@ToolDeskSupport";
 const ANNOUNCEMENTS_URL = process.env.ANNOUNCEMENTS_URL || API_BASE;
 
@@ -41,8 +41,13 @@ let lastFetch = 0;
 const pendingQty = new Map();
 // userId -> { productId, productName, unitPrice, qty, total, paymentMethod, awaitingContact, defaultName, defaultContact }
 const pendingContact = new Map();
-// userId -> { orderId, total, paymentMethod, awaitingProof }
+// userId -> { orderId, qty, total, paymentMethod, awaitingProof }
 const pendingProof = new Map();
+
+function isAdmin(ctx) {
+  if (!ADMIN_CHAT_ID) return false;
+  return String(ctx.from?.id || "") === ADMIN_CHAT_ID;
+}
 
 async function getProducts(force = false) {
   const now = Date.now();
@@ -158,6 +163,7 @@ async function showPaymentMethods(ctx, session) {
   await ctx.reply(
     [
       "Choose payment method:",
+      `Qty: *${session.qty}*`,
       `Total: *${totalText}* (${session.qty} × ${session.productName})`
     ].join("\n"),
     {
@@ -171,21 +177,26 @@ async function showPaymentMethods(ctx, session) {
 }
 
 async function submitOrder(ctx, session) {
-  const clientOrderRef = `TD-${Date.now()}-${ctx.from.id}-${session.productId}`;
+  const clientOrderRef = `TD-${Date.now()}-${ctx.from.id}-${Math.random().toString(36).slice(2, 7)}`;
+  const totalText = session.unitPrice !== null ? `$${session.total.toFixed(2)}` : "N/A";
 
   const res = await fetch(`${API_BASE}/api/orders`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      "Idempotency-Key": clientOrderRef,
+      "X-Client-Order-Ref": clientOrderRef,
       ...(ADMIN_KEY ? { "x-admin-key": ADMIN_KEY } : {})
     },
     body: JSON.stringify({
       clientOrderRef,
+      idempotencyKey: clientOrderRef,
       productId: session.productId,
       toolId: session.productId,
       itemId: session.productId,
       quantity: session.qty,
       qty: session.qty,
+      totalAmount: session.total,
       paymentMethod: session.paymentMethod,
       buyerName: session.buyerName,
       buyerContact: session.buyerContact,
@@ -196,7 +207,8 @@ async function submitOrder(ctx, session) {
       channel: "telegram",
       telegramUserId: ctx.from.id,
       telegramUsername: ctx.from.username || "",
-      productName: session.productName
+      productName: session.productName,
+      notes: `Qty: ${session.qty} | Payment Method: ${session.paymentMethod}`
     })
   });
 
@@ -210,10 +222,10 @@ async function submitOrder(ctx, session) {
 
   const order = await res.json();
   const orderId = order.id || order.orderId || clientOrderRef;
-  const totalText = session.unitPrice !== null ? `$${session.total.toFixed(2)}` : "N/A";
 
   pendingProof.set(ctx.from.id, {
     orderId,
+    qty: session.qty,
     total: totalText,
     paymentMethod: session.paymentMethod,
     awaitingProof: false
@@ -223,8 +235,10 @@ async function submitOrder(ctx, session) {
     [
       `✅ *Order created!* ID: \`${orderId}\``,
       "",
-      `📦 *Item:* ${session.productName} (×${session.qty})`,
+      `📦 *Item:* ${session.productName}`,
+      `🔢 *Qty:* ${session.qty}`,
       `💵 *Total:* ${totalText}`,
+      `💳 *Payment Method:* ${session.paymentMethod}`,
       `🔶 *Binance Pay ID:* \`${BINANCE_PAY_ID}\``,
       "",
       "1. Send the exact amount via *Binance Pay*.",
@@ -241,6 +255,29 @@ async function submitOrder(ctx, session) {
   );
 }
 
+async function syncOrderStatus(orderId, status, proofRef, adminId) {
+  try {
+    const res = await fetch(`${API_BASE}/api/orders/${encodeURIComponent(orderId)}/status`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(ADMIN_KEY ? { "x-admin-key": ADMIN_KEY } : {})
+      },
+      body: JSON.stringify({
+        status,
+        proofRef: proofRef || "",
+        adminId: String(adminId || "")
+      })
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      console.error("STATUS_SYNC_ERR:", res.status, txt);
+    }
+  } catch (err) {
+    console.error("STATUS_SYNC_FAILED:", err.message);
+  }
+}
+
 async function notifyAdminProof(ctx, proof, details) {
   if (!ADMIN_CHAT_ID) return;
   try {
@@ -249,7 +286,9 @@ async function notifyAdminProof(ctx, proof, details) {
       [
         "🧾 *New Payment Proof*",
         `Order ID: \`${proof.orderId}\``,
+        `Qty: *${proof.qty ?? 1}*`,
         `Amount: *${proof.total}*`,
+        `Payment Method: *${proof.paymentMethod || "Binance Pay"}*`,
         `Buyer: ${ctx.from.username ? `@${ctx.from.username}` : ctx.from.id} (\`${ctx.from.id}\`)`,
         `Details: ${details}`
       ].join("\n"),
@@ -393,6 +432,7 @@ bot.action(/^PAID_(.+)$/, async (ctx) => {
 
   const existing = pendingProof.get(ctx.from.id) || {
     orderId,
+    qty: 1,
     total: "N/A",
     paymentMethod: "Binance Pay"
   };
@@ -405,10 +445,19 @@ bot.action(/^PAID_(.+)$/, async (ctx) => {
 });
 
 bot.action(/^APPR_(\d+)_(.+)$/, async (ctx) => {
+  if (!isAdmin(ctx)) {
+    return ctx.answerCbQuery("Unauthorized", { show_alert: true });
+  }
   const buyerId = ctx.match[1];
   const orderId = ctx.match[2];
   await ctx.answerCbQuery("Approved");
-  await ctx.editMessageText(`✅ Approved Order \`${orderId}\``, { parse_mode: "Markdown" });
+
+  await syncOrderStatus(orderId, "PAID", "Telegram Admin Approved", ctx.from.id);
+
+  await ctx.editMessageText(
+    `✅ Approved Order \`${orderId}\` by admin \`${ctx.from.id}\` at ${new Date().toISOString()}`,
+    { parse_mode: "Markdown" }
+  );
   await bot.telegram.sendMessage(
     buyerId,
     `✅ Payment verified for Order \`${orderId}\`! Your item will be delivered shortly.`,
@@ -417,10 +466,19 @@ bot.action(/^APPR_(\d+)_(.+)$/, async (ctx) => {
 });
 
 bot.action(/^REJ_(\d+)_(.+)$/, async (ctx) => {
+  if (!isAdmin(ctx)) {
+    return ctx.answerCbQuery("Unauthorized", { show_alert: true });
+  }
   const buyerId = ctx.match[1];
   const orderId = ctx.match[2];
   await ctx.answerCbQuery("Rejected");
-  await ctx.editMessageText(`❌ Rejected Order \`${orderId}\``, { parse_mode: "Markdown" });
+
+  await syncOrderStatus(orderId, "REJECTED", "Telegram Admin Rejected", ctx.from.id);
+
+  await ctx.editMessageText(
+    `❌ Rejected Order \`${orderId}\` by admin \`${ctx.from.id}\` at ${new Date().toISOString()}`,
+    { parse_mode: "Markdown" }
+  );
   await bot.telegram.sendMessage(
     buyerId,
     `❌ Payment proof for Order \`${orderId}\` could not be verified. Please contact ${SUPPORT_HANDLE}.`,
@@ -435,6 +493,7 @@ bot.on("photo", async (ctx) => {
   const caption = ctx.message.caption?.trim() || "Screenshot attached";
   pendingProof.delete(ctx.from.id);
 
+  await syncOrderStatus(proof.orderId, "PENDING_REVIEW", caption, "");
   await notifyAdminProof(ctx, proof, caption);
 
   await ctx.reply(
@@ -499,6 +558,7 @@ bot.on("text", async (ctx) => {
   if (proof && proof.awaitingProof) {
     pendingProof.delete(userId);
 
+    await syncOrderStatus(proof.orderId, "PENDING_REVIEW", `TXID: ${text}`, "");
     await notifyAdminProof(ctx, proof, `TXID: ${text}`);
 
     await ctx.reply(
