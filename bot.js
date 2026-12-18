@@ -6,6 +6,9 @@ const ADMIN_KEY = process.env.ADMIN_SYNC_KEY || "";
 const SUPPORT_HANDLE = process.env.SUPPORT_HANDLE || "@ToolDeskSupport";
 const ANNOUNCEMENTS_URL = process.env.ANNOUNCEMENTS_URL || API_BASE;
 
+// Set BINANCE_PAY_ID in Railway Variables (e.g. 123456789)
+const BINANCE_PAY_ID = process.env.BINANCE_PAY_ID || "Set BINANCE_PAY_ID in Railway Variables";
+
 if (!BOT_TOKEN) {
   console.error("Missing TELEGRAM_BOT_TOKEN");
   process.exit(1);
@@ -33,8 +36,12 @@ const CATEGORY_RULES = [
 let cachedProducts = [];
 let lastFetch = 0;
 
-// Waiting for "Name, Contact" after clicking Buy Now
-const pendingCheckout = new Map();
+// userId -> { productId, productName, unitPrice, maxQty }
+const pendingQty = new Map();
+// userId -> { productId, productName, unitPrice, qty, total, buyerName, buyerContact, paymentMethod }
+const pendingContact = new Map();
+// userId -> { orderId, total, paymentMethod, awaitingProof }
+const pendingProof = new Map();
 
 async function getProducts(force = false) {
   const now = Date.now();
@@ -51,8 +58,9 @@ async function getProducts(force = false) {
   return cachedProducts;
 }
 
-function getPrice(item) {
-  return (
+function getPriceNum(item) {
+  if (!item) return null;
+  const raw =
     item.price ??
     item.finalPrice ??
     item.sellPrice ??
@@ -60,9 +68,26 @@ function getPrice(item) {
     item.markupPrice ??
     item.retailPrice ??
     item.usdPrice ??
-    item.amount ??
-    "N/A"
-  );
+    item.amount;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+
+function formatPrice(item) {
+  const num = getPriceNum(item);
+  return num !== null ? num.toFixed(2) : "N/A";
+}
+
+function getStock(item) {
+  const raw = item?.stock ?? item?.quantity ?? item?.available;
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.floor(num) : null;
+}
+
+function getSold(item) {
+  const raw = item?.sold ?? item?.ordersCount;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? Math.floor(num) : null;
 }
 
 function detectCategory(name = "") {
@@ -101,13 +126,13 @@ function welcomeText() {
   return [
     "☁️ *Welcome to ToolDesk* ❤️",
     "",
-    "🛒 Shop 24/7: Select product → Make payment → Receive your item",
+    "🛒 Shop 24/7: Select product → Quantity → Pay with Binance → Receive your item",
     "",
     "⚠️ Please read the product description carefully before purchasing.",
     "♻️ Refunds are only provided for issues originating from the Shop.",
     "Refund amount = (Total price / Warranty period) × Remaining warranty days.",
     "",
-    "🧾 If you encounter an issue with an account, please send your Order ID and a screenshot of the error to the Admin.",
+    "🧾 If you encounter an issue with an account, send your Order ID and a screenshot of the error to Support.",
     "",
     `☎️ Support: ${SUPPORT_HANDLE}`,
     `📣 Announcements: ${ANNOUNCEMENTS_URL}`
@@ -127,9 +152,24 @@ async function sendHome(ctx, forceRefresh = false) {
   }
 }
 
-async function submitOrder(ctx, { productId, buyerName, buyerContact }) {
-  const chosen = cachedProducts.find((p) => String(p.id) === String(productId));
+async function showPaymentMethods(ctx, session) {
+  const totalText = session.unitPrice !== null ? `$${session.total.toFixed(2)}` : "N/A";
+  await ctx.reply(
+    [
+      "Choose payment method:",
+      `Total: *${totalText}* (${session.qty} × ${session.productName})`
+    ].join("\n"),
+    {
+      parse_mode: "Markdown",
+      ...Markup.inlineKeyboard([
+        [Markup.button.callback("🔶 Pay with Binance", "PAY_BINANCE")],
+        [Markup.button.callback("❌ Cancel", "CANCEL_FLOW")]
+      ])
+    }
+  );
+}
 
+async function submitOrder(ctx, session) {
   const res = await fetch(`${API_BASE}/api/orders`, {
     method: "POST",
     headers: {
@@ -137,19 +177,22 @@ async function submitOrder(ctx, { productId, buyerName, buyerContact }) {
       ...(ADMIN_KEY ? { "x-admin-key": ADMIN_KEY } : {})
     },
     body: JSON.stringify({
-      productId,
-      toolId: productId,
-      itemId: productId,
-      quantity: 1,
-      qty: 1,
-      buyerName,
-      buyerContact,
-      customerName: buyerName,
-      email: buyerContact.includes("@") ? buyerContact : `${ctx.from.id}@telegram.local`,
+      productId: session.productId,
+      toolId: session.productId,
+      itemId: session.productId,
+      quantity: session.qty,
+      qty: session.qty,
+      paymentMethod: session.paymentMethod,
+      buyerName: session.buyerName,
+      buyerContact: session.buyerContact,
+      customerName: session.buyerName,
+      email: session.buyerContact.includes("@")
+        ? session.buyerContact
+        : `${ctx.from.id}@telegram.local`,
       channel: "telegram",
       telegramUserId: ctx.from.id,
       telegramUsername: ctx.from.username || "",
-      productName: chosen?.name || chosen?.title || ""
+      productName: session.productName
     })
   });
 
@@ -162,7 +205,36 @@ async function submitOrder(ctx, { productId, buyerName, buyerContact }) {
   }
 
   const order = await res.json();
-  await ctx.reply(`✅ Order received! ID: ${order.id || order.orderId || "Pending"}`);
+  const orderId = order.id || order.orderId || "Pending";
+  const totalText = session.unitPrice !== null ? `$${session.total.toFixed(2)}` : "N/A";
+
+  pendingProof.set(ctx.from.id, {
+    orderId,
+    total: totalText,
+    paymentMethod: session.paymentMethod,
+    awaitingProof: false
+  });
+
+  await ctx.reply(
+    [
+      `✅ *Order created!* ID: \`${orderId}\``,
+      "",
+      `📦 *Item:* ${session.productName} (×${session.qty})`,
+      `💵 *Total:* ${totalText}`,
+      `🔶 *Binance Pay ID:* \`${BINANCE_PAY_ID}\``,
+      "",
+      "1. Send the exact amount via *Binance Pay*.",
+      "2. Tap *I Have Paid* below, then send your *TXID / reference* or *screenshot*.",
+      `3. Need help? Contact ${SUPPORT_HANDLE}.`
+    ].join("\n"),
+    {
+      parse_mode: "Markdown",
+      ...Markup.inlineKeyboard([
+        [Markup.button.callback("💳 I Have Paid", `PAID_${orderId}`)],
+        [Markup.button.callback("⬅️ Back to Categories", "REFRESH_PRODUCTS")]
+      ])
+    }
+  );
 }
 
 bot.start((ctx) => sendHome(ctx, false));
@@ -171,6 +243,13 @@ bot.command("tools", (ctx) => sendHome(ctx, false));
 bot.action("REFRESH_PRODUCTS", async (ctx) => {
   await ctx.answerCbQuery("Refreshing...");
   await sendHome(ctx, true);
+});
+
+bot.action("CANCEL_FLOW", async (ctx) => {
+  await ctx.answerCbQuery("Cancelled");
+  pendingQty.delete(ctx.from.id);
+  pendingContact.delete(ctx.from.id);
+  await ctx.reply("Order cancelled.");
 });
 
 bot.action(/^CAT_(.+)$/, async (ctx) => {
@@ -188,15 +267,48 @@ bot.action(/^CAT_(.+)$/, async (ctx) => {
 
   const buttons = matched.map((item) => [
     Markup.button.callback(
-      `${String(item.name || item.title || "Tool").slice(0, 38)} | $${getPrice(item)}`,
-      `BUY_${item.id}`
+      `${String(item.name || item.title || "Tool").slice(0, 38)} | $${formatPrice(item)}`,
+      `VIEW_${item.id}`
     )
   ]);
   buttons.push([Markup.button.callback("⬅️ Back to Categories", "REFRESH_PRODUCTS")]);
 
-  await ctx.reply(`*${catKey.toUpperCase()} Tools* — select one to order:`, {
+  await ctx.reply(`*${catKey.toUpperCase()} Tools* — select one to view details:`, {
     parse_mode: "Markdown",
     ...Markup.inlineKeyboard(buttons)
+  });
+});
+
+bot.action(/^VIEW_(.+)$/, async (ctx) => {
+  const productId = ctx.match[1];
+  await ctx.answerCbQuery();
+
+  const products = await getProducts(false);
+  const item = products.find((p) => String(p.id) === String(productId));
+  if (!item) {
+    return ctx.reply("Product not found. Please refresh products.");
+  }
+
+  const name = item.name || item.title || "Digital Tool";
+  const priceText = formatPrice(item);
+  const stock = getStock(item);
+  const sold = getSold(item);
+  const desc = String(item.description || item.desc || "Full warranty digital product.").slice(0, 600);
+
+  const lines = [
+    `🔥 *${name}*`,
+    `💵 Price: *$${priceText}*`
+  ];
+  if (stock !== null) lines.push(`➕ Stock: ${stock}`);
+  if (sold !== null) lines.push(`📊 Sold: ${sold}`);
+  lines.push("", `📝 *Description:*`, desc);
+
+  await ctx.reply(lines.join("\n"), {
+    parse_mode: "Markdown",
+    ...Markup.inlineKeyboard([
+      [Markup.button.callback("🛒 Buy Now", `BUY_${item.id}`)],
+      [Markup.button.callback("⬅️ Back to Categories", "REFRESH_PRODUCTS")]
+    ])
   });
 });
 
@@ -204,55 +316,138 @@ bot.action(/^BUY_(.+)$/, async (ctx) => {
   const productId = ctx.match[1];
   await ctx.answerCbQuery();
 
-  const userId = ctx.from.id;
+  const products = await getProducts(false);
+  const item = products.find((p) => String(p.id) === String(productId));
+  const productName = item?.name || item?.title || "Digital Tool";
+  const unitPrice = getPriceNum(item);
+  const stock = getStock(item);
+  const maxQty = stock ?? 50;
+
+  pendingContact.delete(ctx.from.id);
+  pendingQty.set(ctx.from.id, { productId, productName, unitPrice, maxQty });
+
+  await ctx.reply(`Enter quantity to buy (1-${maxQty}):`);
+});
+
+bot.action("PAY_BINANCE", async (ctx) => {
+  await ctx.answerCbQuery();
+  const session = pendingContact.get(ctx.from.id);
+  if (!session) {
+    return ctx.reply("No active checkout. Please select a product again.");
+  }
+
+  session.paymentMethod = "Binance Pay";
+  session.awaitingContact = true;
+  pendingContact.set(ctx.from.id, session);
+
   const defaultName =
     [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ").trim() ||
     ctx.from.username ||
     "Telegram User";
-  const defaultContact = ctx.from.username ? `@${ctx.from.username}` : `tg:${userId}`;
-
-  pendingCheckout.set(userId, { productId, defaultName, defaultContact });
+  const defaultContact = ctx.from.username ? `@${ctx.from.username}` : `tg:${ctx.from.id}`;
+  session.defaultName = defaultName;
+  session.defaultContact = defaultContact;
 
   await ctx.reply(
     [
-      "To complete your order, send your *Name* and *Contact* (WhatsApp/Email/Telegram).",
-      "Format: `John Doe, 0771234567`",
-      "Or reply `OK` to use your Telegram profile details."
+      `🔶 *Binance Pay ID:* \`${BINANCE_PAY_ID}\``,
+      "",
+      "Send your *Name* and *Contact* (`John Doe, 0771234567`), or reply `OK` to use your Telegram profile."
     ].join("\n"),
+    { parse_mode: "Markdown" }
+  );
+});
+
+bot.action(/^PAID_(.+)$/, async (ctx) => {
+  const orderId = ctx.match[1];
+  await ctx.answerCbQuery();
+
+  const existing = pendingProof.get(ctx.from.id) || {
+    orderId,
+    total: "N/A",
+    paymentMethod: "Binance Pay"
+  };
+  pendingProof.set(ctx.from.id, { ...existing, orderId, awaitingProof: true });
+
+  await ctx.reply(
+    `Please send your *TXID / payment reference* or *screenshot* for Order \`${orderId}\`.`,
+    { parse_mode: "Markdown" }
+  );
+});
+
+bot.on("photo", async (ctx) => {
+  const proof = pendingProof.get(ctx.from.id);
+  if (!proof || !proof.awaitingProof) return;
+
+  const caption = ctx.message.caption?.trim() || "Screenshot attached";
+  pendingProof.delete(ctx.from.id);
+
+  await ctx.reply(
+    `✅ Payment proof received for Order \`${proof.orderId}\` (${caption}). Support will verify and deliver shortly.`,
     { parse_mode: "Markdown" }
   );
 });
 
 bot.on("text", async (ctx) => {
   const userId = ctx.from.id;
-  const pending = pendingCheckout.get(userId);
-  if (!pending) return;
-
   const text = ctx.message.text.trim();
+
   if (text.toLowerCase() === "/cancel") {
-    pendingCheckout.delete(userId);
-    return ctx.reply("Order cancelled.");
+    pendingQty.delete(userId);
+    pendingContact.delete(userId);
+    pendingProof.delete(userId);
+    return ctx.reply("Cancelled.");
   }
 
-  let buyerName = pending.defaultName;
-  let buyerContact = pending.defaultContact;
-
-  if (text.toLowerCase() !== "ok") {
-    const parts = text.split(",").map((s) => s.trim()).filter(Boolean);
-    if (parts.length >= 2) {
-      buyerName = parts[0];
-      buyerContact = parts.slice(1).join(", ");
-    } else {
-      buyerContact = text;
+  const qtyState = pendingQty.get(userId);
+  if (qtyState) {
+    const qty = Number(text);
+    if (!Number.isInteger(qty) || qty < 1 || qty > qtyState.maxQty) {
+      return ctx.reply(`Please enter a valid number between 1 and ${qtyState.maxQty}.`);
     }
+
+    pendingQty.delete(userId);
+    const total = qtyState.unitPrice !== null ? qtyState.unitPrice * qty : 0;
+    const session = {
+      ...qtyState,
+      qty,
+      total,
+      paymentMethod: "Binance Pay",
+      awaitingContact: false
+    };
+    pendingContact.set(userId, session);
+    await showPaymentMethods(ctx, session);
+    return;
   }
 
-  pendingCheckout.delete(userId);
-  await submitOrder(ctx, {
-    productId: pending.productId,
-    buyerName,
-    buyerContact
-  });
+  const contactState = pendingContact.get(userId);
+  if (contactState && contactState.awaitingContact) {
+    let buyerName = contactState.defaultName;
+    let buyerContact = contactState.defaultContact;
+
+    if (text.toLowerCase() !== "ok") {
+      const parts = text.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length >= 2) {
+        buyerName = parts[0];
+        buyerContact = parts.slice(1).join(", ");
+      } else {
+        buyerContact = text;
+      }
+    }
+
+    pendingContact.delete(userId);
+    await submitOrder(ctx, { ...contactState, buyerName, buyerContact });
+    return;
+  }
+
+  const proof = pendingProof.get(userId);
+  if (proof && proof.awaitingProof) {
+    pendingProof.delete(userId);
+    await ctx.reply(
+      `✅ Payment reference \`${text}\` recorded for Order \`${proof.orderId}\`. Support will verify and deliver shortly.`,
+      { parse_mode: "Markdown" }
+    );
+  }
 });
 
 bot.launch();
